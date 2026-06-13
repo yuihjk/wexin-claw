@@ -18,7 +18,6 @@ use tokio::{
 };
 
 use crate::{
-    logger::Logger,
     protocol::{
         extract_completed_agent_text, extract_delta_text, extract_error_message, extract_thread_id,
         extract_turn_id, get_array_at, get_string_at,
@@ -55,7 +54,6 @@ pub struct CodexAppServerClient {
 struct CodexInner {
     config: ClawConfig,
     paths: AppPaths,
-    logger: Logger,
     known_thread_count: Arc<dyn Fn() -> usize + Send + Sync>,
     child: Mutex<Option<Child>>,
     stdin: Mutex<Option<ChildStdin>>,
@@ -74,7 +72,6 @@ impl CodexAppServerClient {
     pub fn new(
         config: ClawConfig,
         paths: AppPaths,
-        logger: Logger,
         known_thread_count: Arc<dyn Fn() -> usize + Send + Sync>,
     ) -> Self {
         let (approval_tx, approval_rx) = mpsc::channel(32);
@@ -82,7 +79,6 @@ impl CodexAppServerClient {
             inner: Arc::new(CodexInner {
                 config,
                 paths,
-                logger,
                 known_thread_count,
                 child: Mutex::new(None),
                 stdin: Mutex::new(None),
@@ -123,16 +119,13 @@ impl CodexAppServerClient {
         *self.inner.status.lock().await = AppServerStatus::Starting;
 
         let args = self.app_server_args();
-        self.inner
-            .logger
-            .info(format!(
-                "codex app-server starting mode={:?} bin={} args={} cwd={}",
-                self.inner.config.codex_app_server_mode,
-                self.inner.config.codex_bin,
-                args.join(" "),
-                self.inner.paths.workspace
-            ))
-            .await;
+        tracing::info!(
+            mode = ?self.inner.config.codex_app_server_mode,
+            bin = %self.inner.config.codex_bin,
+            args = %args.join(" "),
+            cwd = %self.inner.paths.workspace,
+            "codex app-server starting"
+        );
         let mut child = Command::new(&self.inner.config.codex_bin)
             .args(&args)
             .current_dir(&self.inner.paths.workspace)
@@ -162,7 +155,7 @@ impl CodexAppServerClient {
         .await?;
         self.notify("initialized", None).await?;
         *self.inner.status.lock().await = AppServerStatus::Ready;
-        self.inner.logger.info("codex app-server ready").await;
+        tracing::info!("codex app-server ready");
         Ok(())
     }
 
@@ -204,20 +197,11 @@ impl CodexAppServerClient {
             "approvalsReviewer",
             self.inner.config.codex_approvals_reviewer.clone(),
         );
-        self.inner
-            .logger
-            .info(format!(
-                "codex thread/start cwd={}",
-                self.inner.paths.workspace
-            ))
-            .await;
+        tracing::info!(cwd = %self.inner.paths.workspace, "codex thread/start");
         let result = self.request("thread/start", Some(params)).await?;
         let thread_id = get_string_at(&result, &["thread", "id"])
             .ok_or_else(|| anyhow!("thread/start did not return thread.id"))?;
-        self.inner
-            .logger
-            .info(format!("codex thread/start ok thread={thread_id}"))
-            .await;
+        tracing::info!(thread_id, "codex thread/start ok");
         Ok(thread_id)
     }
 
@@ -242,30 +226,21 @@ impl CodexAppServerClient {
             "sandbox",
             self.inner.config.codex_sandbox.clone(),
         );
-        self.inner
-            .logger
-            .info(format!("codex thread/resume thread={thread_id}"))
-            .await;
+        tracing::info!(thread_id, "codex thread/resume");
         let result = self.request("thread/resume", Some(params)).await?;
         let resumed =
             get_string_at(&result, &["thread", "id"]).unwrap_or_else(|| thread_id.to_string());
-        self.inner
-            .logger
-            .info(format!("codex thread/resume ok thread={resumed}"))
-            .await;
+        tracing::info!(thread_id = %resumed, "codex thread/resume ok");
         Ok(resumed)
     }
 
     pub async fn run_turn(&self, thread_id: &str, text: &str) -> Result<String> {
         self.ensure_started().await?;
-        self.inner
-            .logger
-            .info(format!(
-                "codex turn/start requested thread={} chars={}",
-                thread_id,
-                text.chars().count()
-            ))
-            .await;
+        tracing::info!(
+            thread_id,
+            chars = text.chars().count(),
+            "codex turn/start requested"
+        );
         let (tx, rx) = oneshot::channel();
         self.inner.active_turns.lock().await.insert(
             thread_id.to_string(),
@@ -299,19 +274,9 @@ impl CodexAppServerClient {
                     if let Some(turn) = self.inner.active_turns.lock().await.get_mut(thread_id) {
                         turn.turn_id = Some(turn_id.clone());
                     }
-                    self.inner
-                        .logger
-                        .info(format!(
-                            "codex turn/start ok thread={thread_id} turn={turn_id}"
-                        ))
-                        .await;
+                    tracing::info!(thread_id, turn_id, "codex turn/start ok");
                 } else {
-                    self.inner
-                        .logger
-                        .warn(format!(
-                            "codex turn/start ok thread={thread_id} without turn id"
-                        ))
-                        .await;
+                    tracing::warn!(thread_id, "codex turn/start ok without turn id");
                 }
             }
             Err(err) => {
@@ -325,13 +290,11 @@ impl CodexAppServerClient {
             Ok(Ok(Err(error))) => Err(anyhow!(error)),
             Ok(Err(_)) => Err(anyhow!("codex turn response channel closed")),
             Err(_) => {
-                self.inner
-                    .logger
-                    .error(format!(
-                        "codex turn timed out thread={} after {}ms",
-                        thread_id, self.inner.config.turn_timeout_ms
-                    ))
-                    .await;
+                tracing::error!(
+                    thread_id,
+                    timeout_ms = self.inner.config.turn_timeout_ms,
+                    "codex turn timed out"
+                );
                 let turn_id = self
                     .inner
                     .active_turns
@@ -414,13 +377,10 @@ impl CodexAppServerClient {
 
     async fn launch_codex_app(&self) {
         if fs::metadata(&self.inner.config.codex_app_path).is_err() {
-            self.inner
-                .logger
-                .warn(format!(
-                    "Codex.app not found at {}; continuing with runtime only",
-                    self.inner.config.codex_app_path
-                ))
-                .await;
+            tracing::warn!(
+                codex_app_path = %self.inner.config.codex_app_path,
+                "Codex.app not found; continuing with runtime only"
+            );
             return;
         }
         let result = Command::new("open")
@@ -431,10 +391,7 @@ impl CodexAppServerClient {
             .status()
             .await;
         if let Err(err) = result {
-            self.inner
-                .logger
-                .warn(format!("failed to open Codex.app: {err}"))
-                .await;
+            tracing::warn!(error = %err, "failed to open Codex.app");
         }
         if self.inner.config.codex_app_launch_wait_ms > 0 {
             tokio::time::sleep(Duration::from_millis(
@@ -527,10 +484,7 @@ impl CodexAppServerClient {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let Ok(message) = serde_json::from_str::<Value>(&line) else {
-                    this.inner
-                        .logger
-                        .warn(format!("Ignoring non-JSON app-server line: {line}"))
-                        .await;
+                    tracing::warn!(line, "ignoring non-JSON app-server line");
                     continue;
                 };
                 this.handle_message(message).await;
@@ -542,11 +496,10 @@ impl CodexAppServerClient {
     }
 
     fn spawn_stderr_reader(&self, stderr: tokio::process::ChildStderr) {
-        let logger = self.inner.logger.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                logger.debug(format!("[codex stderr] {line}")).await;
+                tracing::debug!(line, "codex stderr");
             }
         });
     }
@@ -586,16 +539,11 @@ impl CodexAppServerClient {
                     if let Some(turn) = self.inner.active_turns.lock().await.get_mut(&thread_id) {
                         turn.turn_id = extract_turn_id(&params);
                     }
-                    self.inner
-                        .logger
-                        .info(format!(
-                            "codex turn/started thread={}{}",
-                            thread_id,
-                            extract_turn_id(&params)
-                                .map(|turn_id| format!(" turn={turn_id}"))
-                                .unwrap_or_default()
-                        ))
-                        .await;
+                    tracing::info!(
+                        thread_id,
+                        turn_id = extract_turn_id(&params),
+                        "codex turn/started"
+                    );
                 }
             }
             "item/agentMessage/delta" => {
@@ -646,14 +594,11 @@ impl CodexAppServerClient {
         *self.inner.last_completed_turn_at.lock().await =
             Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
         let text = turn.chunks.join("").trim().to_string();
-        self.inner
-            .logger
-            .info(format!(
-                "codex turn/completed thread={} responseChars={}",
-                key,
-                text.chars().count()
-            ))
-            .await;
+        tracing::info!(
+            thread_id = %key,
+            response_chars = text.chars().count(),
+            "codex turn/completed"
+        );
         if let Some(tx) = turn.tx.take() {
             let _ = tx.send(Ok(if text.is_empty() {
                 "Codex 本轮没有返回文本。".to_string()
@@ -668,10 +613,7 @@ impl CodexAppServerClient {
         let key = active.keys().next().cloned();
         if let Some(key) = key {
             if let Some(mut turn) = active.remove(&key) {
-                self.inner
-                    .logger
-                    .error(format!("codex turn failed thread={key}: {error}"))
-                    .await;
+                tracing::error!(thread_id = %key, error, "codex turn failed");
                 if let Some(tx) = turn.tx.take() {
                     let _ = tx.send(Err(error));
                 }

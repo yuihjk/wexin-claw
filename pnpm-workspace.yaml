@@ -3,6 +3,7 @@ packages:
   - wx-channel-wrapper
   - wx-channel-demo
   - codex-claw
+  - app/web
 confirmModulesPurge: false
 allowBuilds:
   esbuild: true

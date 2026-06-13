@@ -39,7 +39,14 @@ async function resolveCredentials(wrapper: typeof import("wx-channel-wrapper")) 
   }
 
   console.log("[codex-claw:channel] credentials not found; starting QR login.");
-  return await wrapper.loginWithQr({ accountId, verbose: true });
+  return await wrapper.loginWithQr({
+    accountId,
+    verbose: true,
+    qrDisplayMode: "external",
+    onLoginEvent: async (event) => {
+      sendToParent(event);
+    },
+  });
 }
 
 async function main(): Promise<void> {
@@ -99,7 +106,14 @@ async function main(): Promise<void> {
   process.once("SIGTERM", () => void stop(channel, "SIGTERM"));
 
   await channel.start();
-  sendToParent({ type: "ready", accountId: credentials.accountId });
+  sendToParent({
+    type: "ready",
+    accountId: credentials.accountId,
+    baseUrl: credentials.baseUrl,
+    cdnBaseUrl: credentials.cdnBaseUrl,
+    enabled: true,
+    configured: Boolean(credentials.token),
+  });
   console.log(`[codex-claw:channel] ready account=${credentials.accountId} home=${paths.home} channel=${path.relative(paths.home, paths.channel)}`);
 }
 

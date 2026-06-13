@@ -10,7 +10,7 @@ use crate::{
     channel::ChannelSupervisor,
     codex::{CodexAppServerClient, CodexApprovalDecision, CodexApprovalRequest},
     commands::{CommandAction, CommandStatus, handle_command},
-    logger::Logger,
+    message_history::MessageHistory,
     protocol::short_id,
     text::{merge_waiting_messages, pending_char_count, split_reply},
     thread_store::ThreadStore,
@@ -34,7 +34,7 @@ struct RouterInner {
     channel: ChannelSupervisor,
     codex: CodexAppServerClient,
     thread_store: Arc<RwLock<ThreadStore>>,
-    logger: Logger,
+    history: MessageHistory,
     queues: Mutex<HashMap<String, SenderState>>,
     pending_approvals: Mutex<HashMap<String, CodexApprovalRequest>>,
 }
@@ -45,7 +45,7 @@ impl MessageRouter {
         channel: ChannelSupervisor,
         codex: CodexAppServerClient,
         thread_store: Arc<RwLock<ThreadStore>>,
-        logger: Logger,
+        history: MessageHistory,
     ) -> Self {
         Self {
             inner: Arc::new(RouterInner {
@@ -53,7 +53,7 @@ impl MessageRouter {
                 channel,
                 codex,
                 thread_store,
-                logger,
+                history,
                 queues: Mutex::new(HashMap::new()),
                 pending_approvals: Mutex::new(HashMap::new()),
             }),
@@ -65,11 +65,7 @@ impl MessageRouter {
             let router = self.clone();
             tokio::spawn(async move {
                 if let Err(err) = router.handle_inbound(message).await {
-                    router
-                        .inner
-                        .logger
-                        .error(format!("message handler failed: {err}"))
-                        .await;
+                    tracing::error!(error = %err, "message handler failed");
                 }
             });
         }
@@ -78,27 +74,24 @@ impl MessageRouter {
     pub async fn run_approvals(&self, mut rx: mpsc::Receiver<CodexApprovalRequest>) {
         while let Some(request) = rx.recv().await {
             if let Err(err) = self.handle_approval_request(request).await {
-                self.inner
-                    .logger
-                    .error(format!("approval handler failed: {err}"))
-                    .await;
+                tracing::error!(error = %err, "approval handler failed");
             }
         }
     }
 
     async fn handle_inbound(&self, message: InboundWeixinMessage) -> Result<()> {
-        let text = message.text.trim().to_string();
         self.inner
-            .logger
-            .info(format!(
-                "router inbound from={} message={} rawChars={} trimmedChars={} text={:?}",
-                short_id(&message.from),
-                message.message_id,
-                message.text.chars().count(),
-                text.chars().count(),
-                text
-            ))
-            .await;
+            .history
+            .spawn_record(MessageHistory::inbound_channel_message(&message));
+        let text = message.text.trim().to_string();
+        tracing::info!(
+            from = %short_id(&message.from),
+            message_id = %message.message_id,
+            raw_chars = message.text.chars().count(),
+            trimmed_chars = text.chars().count(),
+            text = ?text,
+            "router inbound"
+        );
         if text.is_empty() {
             return Ok(());
         }
@@ -134,13 +127,13 @@ impl MessageRouter {
         match action {
             CommandAction::None => Ok(false),
             CommandAction::Reply(reply) => {
-                self.inner.channel.send_text(sender_id, &reply).await?;
+                self.send_channel_text(sender_id, &reply).await?;
                 Ok(true)
             }
             CommandAction::ResetAndReply(reply) => {
                 self.inner.thread_store.write().await.delete(sender_id)?;
                 self.reset_queue(sender_id).await;
-                self.inner.channel.send_text(sender_id, &reply).await?;
+                self.send_channel_text(sender_id, &reply).await?;
                 Ok(true)
             }
         }
@@ -150,15 +143,12 @@ impl MessageRouter {
         let mut queues = self.inner.queues.lock().await;
         let state = queues.entry(sender_id.clone()).or_default();
         if state.running {
-            self.inner
-                .logger
-                .info(format!(
-                    "queue pending sender={} chars={} pending={}",
-                    short_id(&sender_id),
-                    text.chars().count(),
-                    state.pending.len() + 1
-                ))
-                .await;
+            tracing::info!(
+                sender = %short_id(&sender_id),
+                chars = text.chars().count(),
+                pending = state.pending.len() + 1,
+                "queue pending"
+            );
             state.pending.push(text);
             let dropped = trim_pending(
                 state,
@@ -168,33 +158,34 @@ impl MessageRouter {
             if !state.pending_notified {
                 state.pending_notified = true;
                 let channel = self.inner.channel.clone();
+                let history = self.inner.history.clone();
                 let sender = sender_id.clone();
                 tokio::spawn(async move {
-                    let _ = channel
-                        .send_text(&sender, "Codex 还在处理上一条消息，已把这条加入等待合并。")
-                        .await;
+                    let text = "Codex 还在处理上一条消息，已把这条加入等待合并。";
+                    if channel.send_text(&sender, text).await.is_ok() {
+                        history.spawn_record(MessageHistory::channel_outbound(text));
+                    }
                 });
             }
             if dropped > 0 {
                 let channel = self.inner.channel.clone();
+                let history = self.inner.history.clone();
                 let sender = sender_id.clone();
                 tokio::spawn(async move {
-                    let _ = channel
-                        .send_text(&sender, "等待队列太长，已丢弃较早的待处理消息。")
-                        .await;
+                    let text = "等待队列太长，已丢弃较早的待处理消息。";
+                    if channel.send_text(&sender, text).await.is_ok() {
+                        history.spawn_record(MessageHistory::channel_outbound(text));
+                    }
                 });
             }
             return;
         }
         state.running = true;
-        self.inner
-            .logger
-            .info(format!(
-                "queue start sender={} chars={}",
-                short_id(&sender_id),
-                text.chars().count()
-            ))
-            .await;
+        tracing::info!(
+            sender = %short_id(&sender_id),
+            chars = text.chars().count(),
+            "queue start"
+        );
         drop(queues);
         let router = self.clone();
         tokio::spawn(async move {
@@ -213,10 +204,7 @@ impl MessageRouter {
             if state.pending.is_empty() {
                 state.running = false;
                 state.pending_notified = false;
-                self.inner
-                    .logger
-                    .info(format!("queue idle sender={}", short_id(&sender_id)))
-                    .await;
+                tracing::info!(sender = %short_id(&sender_id), "queue idle");
                 break;
             }
             let pending = std::mem::take(&mut state.pending);
@@ -224,69 +212,58 @@ impl MessageRouter {
             drop(queues);
             next_text = merge_waiting_messages(&pending);
             if next_text.is_empty() {
-                self.inner
-                    .logger
-                    .warn(format!(
-                        "queue merged empty sender={} count={}",
-                        short_id(&sender_id),
-                        pending.len()
-                    ))
-                    .await;
+                tracing::warn!(
+                    sender = %short_id(&sender_id),
+                    count = pending.len(),
+                    "queue merged empty"
+                );
                 break;
             }
-            self.inner
-                .logger
-                .info(format!(
-                    "queue merged sender={} count={} chars={}",
-                    short_id(&sender_id),
-                    pending.len(),
-                    next_text.chars().count()
-                ))
-                .await;
+            tracing::info!(
+                sender = %short_id(&sender_id),
+                count = pending.len(),
+                chars = next_text.chars().count(),
+                "queue merged"
+            );
         }
     }
 
     async fn process_codex_message(&self, sender_id: &str, text: &str) {
-        self.inner
-            .logger
-            .info(format!(
-                "router codex processing start sender={} chars={} text={:?}",
-                short_id(sender_id),
-                text.chars().count(),
-                text
-            ))
-            .await;
+        tracing::info!(
+            sender = %short_id(sender_id),
+            chars = text.chars().count(),
+            text = ?text,
+            "router codex processing start"
+        );
         let result = async {
             self.inner.channel.send_typing(sender_id).await.ok();
             let thread_id = self.resolve_thread(sender_id).await?;
+            tracing::info!(
+                sender = %short_id(sender_id),
+                thread_id,
+                "router codex thread resolved"
+            );
             self.inner
-                .logger
-                .info(format!(
-                    "router codex thread resolved sender={} thread={}",
-                    short_id(sender_id),
-                    thread_id
-                ))
-                .await;
+                .history
+                .spawn_record(MessageHistory::codex_input(text));
             let response = self.inner.codex.run_turn(&thread_id, text).await?;
-            let chunks = split_reply(&response, self.inner.config.max_reply_chars);
             self.inner
-                .logger
-                .info(format!(
-                    "router codex response sender={} thread={} responseChars={} chunks={}",
-                    short_id(sender_id),
-                    thread_id,
-                    response.chars().count(),
-                    chunks.len()
-                ))
-                .await;
+                .history
+                .spawn_record(MessageHistory::codex_output(&response));
+            let chunks = split_reply(&response, self.inner.config.max_reply_chars);
+            tracing::info!(
+                sender = %short_id(sender_id),
+                thread_id,
+                response_chars = response.chars().count(),
+                chunks = chunks.len(),
+                "router codex response"
+            );
             if chunks.is_empty() {
-                self.inner
-                    .channel
-                    .send_text(sender_id, "Codex 本轮没有返回文本。")
+                self.send_channel_text(sender_id, "Codex 本轮没有返回文本。")
                     .await?;
             } else {
                 for chunk in chunks {
-                    self.inner.channel.send_text(sender_id, &chunk).await?;
+                    self.send_channel_text(sender_id, &chunk).await?;
                 }
             }
             Ok::<(), anyhow::Error>(())
@@ -294,14 +271,9 @@ impl MessageRouter {
         .await;
 
         if let Err(err) = result {
-            self.inner
-                .logger
-                .error(format!("Codex turn failed for sender={sender_id}: {err}"))
-                .await;
+            tracing::error!(sender_id, error = %err, "Codex turn failed");
             let _ = self
-                .inner
-                .channel
-                .send_text(sender_id, &format!("Codex 处理失败：{err}"))
+                .send_channel_text(sender_id, &format!("Codex 处理失败：{err}"))
                 .await;
         }
         self.inner.pending_approvals.lock().await.remove(sender_id);
@@ -322,14 +294,12 @@ impl MessageRouter {
                     return Ok(resumed);
                 }
                 Err(err) => {
-                    self.inner
-                        .logger
-                        .warn(format!(
-                            "thread resume failed sender={} thread={}: {err}",
-                            short_id(sender_id),
-                            existing
-                        ))
-                        .await;
+                    tracing::warn!(
+                        sender = %short_id(sender_id),
+                        thread_id = %existing,
+                        error = %err,
+                        "thread resume failed"
+                    );
                 }
             }
         }
@@ -338,14 +308,11 @@ impl MessageRouter {
             let mut store = self.inner.thread_store.write().await;
             store.set(sender_id, created.clone())?;
         }
-        self.inner
-            .logger
-            .info(format!(
-                "created thread sender={} thread={}",
-                short_id(sender_id),
-                created
-            ))
-            .await;
+        tracing::info!(
+            sender = %short_id(sender_id),
+            thread_id = %created,
+            "created thread"
+        );
         Ok(created)
     }
 
@@ -371,18 +338,12 @@ impl MessageRouter {
             .lock()
             .await
             .insert(sender_id.clone(), request.clone());
-        self.inner
-            .logger
-            .info(format!(
-                "approval request sent sender={} method={}",
-                short_id(&sender_id),
-                request.method
-            ))
-            .await;
-        self.inner
-            .channel
-            .send_text(&sender_id, &request.message)
-            .await?;
+        tracing::info!(
+            sender = %short_id(&sender_id),
+            method = %request.method,
+            "approval request sent"
+        );
+        self.send_channel_text(&sender_id, &request.message).await?;
         Ok(())
     }
 
@@ -407,21 +368,25 @@ impl MessageRouter {
         }
         if let (Some(thread_id), Some(turn_id)) = (&request.thread_id, &request.turn_id) {
             if let Err(err) = self.inner.codex.steer_turn(thread_id, turn_id, text).await {
-                self.inner
-                    .channel
-                    .send_text(
-                        sender_id,
-                        &format!("发送用户意见失败：{err}\n请回复：\n1: accept 2: decline"),
-                    )
-                    .await?;
+                self.send_channel_text(
+                    sender_id,
+                    &format!("发送用户意见失败：{err}\n请回复：\n1: accept 2: decline"),
+                )
+                .await?;
             }
         } else {
-            self.inner
-                .channel
-                .send_text(sender_id, "当前审批请求缺少 turnId，无法把这条消息作为用户意见发送。请回复：\n1: accept 2: decline")
+            self.send_channel_text(sender_id, "当前审批请求缺少 turnId，无法把这条消息作为用户意见发送。请回复：\n1: accept 2: decline")
                 .await?;
         }
         Ok(true)
+    }
+
+    async fn send_channel_text(&self, sender_id: &str, text: &str) -> Result<()> {
+        self.inner.channel.send_text(sender_id, text).await?;
+        self.inner
+            .history
+            .spawn_record(MessageHistory::channel_outbound(text));
+        Ok(())
     }
 
     async fn reset_queue(&self, sender_id: &str) {

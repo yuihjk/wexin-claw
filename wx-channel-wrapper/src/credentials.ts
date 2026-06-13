@@ -5,7 +5,7 @@ import { DEFAULT_BASE_URL, CDN_BASE_URL, listIndexedWeixinAccountIds, loadWeixin
 import { displayQRCode, startWeixinLoginWithQr, waitForWeixinLogin } from "openclaw-weixin/src/auth/login-qr.js";
 import { resolveStateDir } from "openclaw-weixin/src/storage/state-dir.js";
 
-import type { WeixinCredentials } from "./types.js";
+import type { WeixinCredentials, WeixinLoginEventHandler } from "./types.js";
 
 export function loadCredentialsFromEnv(env: NodeJS.ProcessEnv = process.env): WeixinCredentials | null {
   const accountId = env.WX_ACCOUNT_ID?.trim();
@@ -82,8 +82,11 @@ export async function loginWithQr(options: {
   apiBaseUrl?: string;
   botType?: string;
   verbose?: boolean;
+  qrDisplayMode?: "terminal" | "external";
+  onLoginEvent?: WeixinLoginEventHandler;
 } = {}): Promise<WeixinCredentials> {
   const apiBaseUrl = options.apiBaseUrl ?? DEFAULT_BASE_URL;
+  const externalDisplay = options.qrDisplayMode === "external";
   const started = await startWeixinLoginWithQr({
     accountId: options.accountId,
     apiBaseUrl,
@@ -92,19 +95,60 @@ export async function loginWithQr(options: {
   });
 
   if (!started.qrcodeUrl) {
+    await options.onLoginEvent?.({
+      type: "loginFailed",
+      sessionKey: started.sessionKey,
+      error: started.message || "Failed to start Weixin QR login",
+    });
     throw new Error(started.message || "Failed to start Weixin QR login");
   }
 
-  await displayQRCode(started.qrcodeUrl);
+  await options.onLoginEvent?.({
+    type: "loginStarted",
+    sessionKey: started.sessionKey,
+    message: started.message,
+  });
+  await options.onLoginEvent?.({
+    type: "loginQr",
+    sessionKey: started.sessionKey,
+    qrcodeUrl: started.qrcodeUrl,
+    message: started.message,
+  });
+  if (!externalDisplay) {
+    await displayQRCode(started.qrcodeUrl);
+  }
   const result = await waitForWeixinLogin({
     sessionKey: started.sessionKey,
     apiBaseUrl,
     botType: options.botType,
     timeoutMs: options.timeoutMs,
     verbose: options.verbose,
+    displayQrOnRefresh: !externalDisplay,
+    terminalOutput: !externalDisplay,
+    allowStdinVerifyCode: !externalDisplay,
+    onStatusChange: async (status) => {
+      await options.onLoginEvent?.({
+        type: "loginStatus",
+        sessionKey: started.sessionKey,
+        status,
+      });
+    },
+    onQrCodeRefresh: async (qrcodeUrl) => {
+      await options.onLoginEvent?.({
+        type: "loginQr",
+        sessionKey: started.sessionKey,
+        qrcodeUrl,
+        message: "二维码已更新，请重新扫描。",
+      });
+    },
   });
 
   if (!result.connected || !result.accountId || !result.botToken) {
+    await options.onLoginEvent?.({
+      type: "loginFailed",
+      sessionKey: started.sessionKey,
+      error: result.message || "Weixin QR login was not completed",
+    });
     throw new Error(result.message || "Weixin QR login was not completed");
   }
 
@@ -121,6 +165,15 @@ export async function loginWithQr(options: {
     userId: result.userId,
   });
   registerWeixinAccountId(credentials.accountId);
+  await options.onLoginEvent?.({
+    type: "loginSucceeded",
+    sessionKey: started.sessionKey,
+    accountId: credentials.accountId,
+    baseUrl: credentials.baseUrl ?? DEFAULT_BASE_URL,
+    cdnBaseUrl: credentials.cdnBaseUrl ?? CDN_BASE_URL,
+    enabled: true,
+    configured: Boolean(credentials.token),
+  });
 
   return credentials;
 }

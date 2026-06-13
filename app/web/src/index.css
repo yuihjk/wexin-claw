@@ -1,0 +1,53 @@
+:root {
+  --bg: #f7f8fa;
+  --panel: #ffffff;
+  --sidebar-bg: #f7f8fa;
+  --text: #253040;
+  --text-strong: #101722;
+  --muted: #697586;
+  --border: #d9dee7;
+  --button-bg: #ffffff;
+  --button-hover: #eef2f7;
+  --nav-active: #ffffff;
+  --danger: #b42318;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: var(--text);
+  background: var(--bg);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111318;
+    --panel: #171a21;
+    --sidebar-bg: #111318;
+    --text: #d5dbe5;
+    --text-strong: #f5f7fa;
+    --muted: #8f9bad;
+    --border: #303641;
+    --button-bg: #1d222b;
+    --button-hover: #252c37;
+    --nav-active: #1d222b;
+    --danger: #ffb4ab;
+  }
+
+  .qr-card {
+    box-shadow:
+      0 24px 56px rgba(0, 0, 0, 0.42),
+      0 0 0 1px rgba(255, 255, 255, 0.06);
+  }
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+}
+
+#root {
+  min-height: 100vh;
+  background: var(--panel);
+}

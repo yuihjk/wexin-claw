@@ -1,10 +1,20 @@
 import type { ChildProcess } from "node:child_process";
 
 import type { InboundWeixinMessage } from "./types.js";
+import type { WeixinLoginEvent } from "wx-channel-wrapper";
 
 export type ChannelEvent =
-  | { type: "ready"; accountId: string }
+  | {
+      type: "ready";
+      accountId: string;
+      baseUrl?: string;
+      cdnBaseUrl?: string;
+      enabled?: boolean;
+      configured?: boolean;
+      name?: string;
+    }
   | { type: "message"; message: InboundWeixinMessage }
+  | WeixinLoginEvent
   | { type: "error"; error: string }
   | { type: "stopped" };
 

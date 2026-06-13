@@ -7,6 +7,34 @@ export type WeixinCredentials = {
   cdnBaseUrl?: string;
 };
 
+export type WeixinChannelInfo = {
+  accountId: string;
+  baseUrl: string;
+  cdnBaseUrl: string;
+  enabled: boolean;
+  configured: boolean;
+  name?: string;
+};
+
+export type WeixinLoginStatus =
+  | "wait"
+  | "scaned"
+  | "confirmed"
+  | "expired"
+  | "scaned_but_redirect"
+  | "need_verifycode"
+  | "verify_code_blocked"
+  | "binded_redirect";
+
+export type WeixinLoginEvent =
+  | { type: "loginStarted"; sessionKey: string; message: string }
+  | { type: "loginQr"; sessionKey: string; qrcodeUrl: string; message: string }
+  | { type: "loginStatus"; sessionKey: string; status: WeixinLoginStatus; message?: string }
+  | ({ type: "loginSucceeded"; sessionKey: string } & WeixinChannelInfo)
+  | { type: "loginFailed"; sessionKey: string; error: string };
+
+export type WeixinLoginEventHandler = (event: WeixinLoginEvent) => void | Promise<void>;
+
 export type WeixinChannelOptions = {
   credentials: WeixinCredentials;
   longPollTimeoutMs?: number;

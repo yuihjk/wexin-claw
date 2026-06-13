@@ -6,6 +6,7 @@ pub struct AppPaths {
     pub channel: String,
     pub channel_tmp: String,
     pub channel_credentials: String,
+    pub history: String,
     pub workspace: String,
     pub state: String,
     pub logs: String,
