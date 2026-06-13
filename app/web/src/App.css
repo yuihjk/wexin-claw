@@ -120,6 +120,10 @@ button:hover {
   background: var(--button-hover);
 }
 
+button:disabled {
+  opacity: 0.55;
+}
+
 button.danger {
   color: var(--danger);
 }
@@ -130,6 +134,89 @@ button.danger {
 
 .channel-panel {
   align-self: start;
+}
+
+.history-panel {
+  min-height: 0;
+}
+
+.history-list {
+  min-height: 0;
+  overflow: auto;
+  padding: 12px 14px 18px;
+  display: grid;
+  align-content: start;
+  gap: 12px;
+}
+
+.history-boundary {
+  min-height: 28px;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.history-row {
+  display: grid;
+  grid-template-columns: 120px minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+
+.history-meta {
+  padding-top: 4px;
+  display: grid;
+  gap: 4px;
+}
+
+.history-meta strong {
+  color: var(--text-strong);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.history-meta span {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.history-bubble {
+  max-width: min(680px, 100%);
+  min-height: 34px;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 9px 11px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.history-row .history-bubble {
+  background: var(--panel);
+}
+
+.media-chip {
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--button-bg);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  line-height: 1;
+}
+
+.muted-text {
+  color: var(--muted);
 }
 
 .login-panel {
@@ -406,7 +493,8 @@ pre {
   }
 
   .toolbar,
-  .log-row {
+  .log-row,
+  .history-row {
     grid-template-columns: 1fr;
   }
 

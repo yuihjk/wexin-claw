@@ -15,5 +15,5 @@ mod types;
 
 pub use channel::ChannelInfo;
 pub use event::{ChannelEvent, MessageEvent, MessageRecord, RuntimeEvent, RuntimeState};
-pub use message_history::{ACTOR_CODEX, ACTOR_MAIN, ACTOR_WX_CHANNEL, MessageCursor};
+pub use message_history::{ACTOR_CODEX, ACTOR_MAIN, ACTOR_WX_CHANNEL, MessageCursor, MessagePage};
 pub use runtime::{ChannelStatusSnapshot, XClawRuntime};

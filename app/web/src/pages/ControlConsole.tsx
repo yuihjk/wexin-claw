@@ -1,6 +1,6 @@
-import { Show, createEffect, createSignal, onCleanup, type JSX } from 'solid-js'
+import { For, Show, createEffect, createSignal, onCleanup, type JSX } from 'solid-js'
 import type { NativeEvent } from '../nativeBridge'
-import { logoutChannel, queryChannelStatus, startXClaw } from '../nativeBridge'
+import { logoutChannel, queryChannelStatus, queryHistory, startXClaw } from '../nativeBridge'
 
 type ActiveSection = 'channel' | 'agent' | 'history' | 'cron'
 
@@ -24,6 +24,17 @@ type ChannelState = {
   info?: ChannelInfo
 }
 
+type HistoryRecord = {
+  id: number
+  kind: string
+  messageId?: string
+  senderId: number
+  recipientId: number
+  text: string
+  hasMedia: boolean
+  channelTimestamp?: number
+}
+
 function payloadObject(payload: unknown): Record<string, unknown> {
   return payload && typeof payload === 'object' ? payload as Record<string, unknown> : {}
 }
@@ -36,6 +47,11 @@ function payloadString(payload: Record<string, unknown>, key: string) {
 function payloadBoolean(payload: Record<string, unknown>, key: string) {
   const value = payload[key]
   return typeof value === 'boolean' ? value : undefined
+}
+
+function payloadNumber(payload: Record<string, unknown>, key: string) {
+  const value = payload[key]
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
 
 function channelInfoFromPayload(payload: Record<string, unknown>): ChannelInfo {
@@ -56,9 +72,62 @@ function isPreparingRuntime(status?: string) {
 function ControlConsole() {
   const [activeSection, setActiveSection] = createSignal<ActiveSection>('channel')
   const [channel, setChannel] = createSignal<ChannelState>({ connected: false })
+  const [historyRecords, setHistoryRecords] = createSignal<HistoryRecord[]>([])
+  const [historyLoaded, setHistoryLoaded] = createSignal(false)
+  const [historyLoading, setHistoryLoading] = createSignal(false)
+  const [historyLoadingMore, setHistoryLoadingMore] = createSignal(false)
+  const [historyHasMore, setHistoryHasMore] = createSignal(false)
+  const [historyError, setHistoryError] = createSignal<string>()
+  const [latestHistoryRequestId, setLatestHistoryRequestId] = createSignal<string>()
+  const [olderHistoryRequestId, setOlderHistoryRequestId] = createSignal<string>()
 
   function append(event: NativeEvent) {
     const payload = payloadObject(event.payload)
+
+    if (event.type === 'history-result') {
+      const requestId = payloadString(payload, 'requestId')
+      const error = payloadString(payload, 'error')
+      if (requestId && (requestId === latestHistoryRequestId() || (historyLoading() && !latestHistoryRequestId()))) {
+        setHistoryLoading(false)
+        setLatestHistoryRequestId(undefined)
+        if (error) {
+          setHistoryError(error)
+          return
+        }
+        setHistoryLoaded(true)
+        setHistoryError(undefined)
+        setHistoryHasMore(payloadBoolean(payload, 'hasMore') ?? false)
+        setHistoryRecords(recordsFromPayload(payload))
+        return
+      }
+      if (requestId && (requestId === olderHistoryRequestId() || (historyLoadingMore() && !olderHistoryRequestId()))) {
+        setHistoryLoadingMore(false)
+        setOlderHistoryRequestId(undefined)
+        if (error) {
+          setHistoryError(error)
+          return
+        }
+        setHistoryError(undefined)
+        setHistoryHasMore(payloadBoolean(payload, 'hasMore') ?? false)
+        setHistoryRecords((records) => mergeHistoryRecords(recordsFromPayload(payload), records))
+        return
+      }
+    }
+
+    if (event.type === 'message-recorded') {
+      const record = historyRecordFromPayload(payload)
+      if (record && isVisibleHistoryRecord(record)) {
+        setHistoryRecords((records) => mergeHistoryRecords(records, [record]))
+      }
+    }
+
+    if (event.type === 'error' && (historyLoading() || historyLoadingMore())) {
+      setHistoryLoading(false)
+      setHistoryLoadingMore(false)
+      setLatestHistoryRequestId(undefined)
+      setOlderHistoryRequestId(undefined)
+      setHistoryError(payloadString(payload, 'message') ?? '加载聊天记录失败')
+    }
 
     if (event.type === 'process-status' || event.type === 'runtime-status') {
       const status = payloadString(payload, 'status')
@@ -194,6 +263,25 @@ function ControlConsole() {
     queryChannelStatus()
   })
 
+  createEffect(() => {
+    if (activeSection() !== 'history' || historyLoaded() || historyLoading()) {
+      return
+    }
+    setHistoryLoading(true)
+    setHistoryError(undefined)
+    setLatestHistoryRequestId(queryHistory({ mode: 'latest', limit: 100 }))
+  })
+
+  function loadOlderHistory() {
+    const first = historyRecords()[0]
+    if (!first || historyLoading() || historyLoadingMore() || !historyHasMore()) {
+      return
+    }
+    setHistoryLoadingMore(true)
+    setHistoryError(undefined)
+    setOlderHistoryRequestId(queryHistory({ mode: 'before', cursorId: first.id, limit: 100 }))
+  }
+
   onCleanup(() => {
     window.__xclawNativeEvent = undefined
   })
@@ -227,11 +315,61 @@ function ControlConsole() {
 
         {activeSection() === 'channel' && <ChannelPanel channel={channel()} />}
         {activeSection() === 'agent' && <section class="blank-panel" aria-label="Agent" />}
-        {activeSection() === 'history' && <section class="blank-panel" aria-label="History" />}
+        {activeSection() === 'history' && (
+          <HistoryPanel
+            records={historyRecords()}
+            loading={historyLoading()}
+            loadingMore={historyLoadingMore()}
+            hasMore={historyHasMore()}
+            error={historyError()}
+            onLoadMore={loadOlderHistory}
+          />
+        )}
         {activeSection() === 'cron' && <section class="blank-panel" aria-label="Cron" />}
       </section>
     </main>
   )
+}
+
+function recordsFromPayload(payload: Record<string, unknown>) {
+  const records = Array.isArray(payload.records) ? payload.records : []
+  return records
+    .map((value) => historyRecordFromPayload(payloadObject(value)))
+    .filter((record): record is HistoryRecord => Boolean(record && isVisibleHistoryRecord(record)))
+}
+
+function historyRecordFromPayload(payload: Record<string, unknown>): HistoryRecord | undefined {
+  const id = payloadNumber(payload, 'id')
+  const kind = payloadString(payload, 'kind')
+  const senderId = payloadNumber(payload, 'senderId')
+  const recipientId = payloadNumber(payload, 'recipientId')
+  if (id === undefined || !kind || senderId === undefined || recipientId === undefined) {
+    return undefined
+  }
+  return {
+    id,
+    kind,
+    messageId: payloadString(payload, 'messageId'),
+    senderId,
+    recipientId,
+    text: payloadString(payload, 'text') ?? '',
+    hasMedia: payloadBoolean(payload, 'hasMedia') ?? false,
+    channelTimestamp: payloadNumber(payload, 'channelTimestamp'),
+  }
+}
+
+function isVisibleHistoryRecord(record: HistoryRecord) {
+  return record.kind === 'channel_inbound' || record.kind === 'channel_outbound'
+}
+
+function mergeHistoryRecords(...groups: HistoryRecord[][]) {
+  const byId = new Map<number, HistoryRecord>()
+  for (const group of groups) {
+    for (const record of group) {
+      byId.set(record.id, record)
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) => a.id - b.id)
 }
 
 function sectionTitle(section: ActiveSection) {
@@ -318,6 +456,107 @@ function ChannelPanel(props: { channel: ChannelState }) {
       </Show>
     </section>
   )
+}
+
+function HistoryPanel(props: {
+  records: HistoryRecord[]
+  loading: boolean
+  loadingMore: boolean
+  hasMore: boolean
+  error?: string
+  onLoadMore: () => void
+}) {
+  let listElement: HTMLDivElement | undefined
+  let initialScrolled = false
+  let previousScrollHeight = 0
+
+  createEffect(() => {
+    const count = props.records.length
+    if (!listElement || props.loading || count === 0) {
+      return
+    }
+    if (!initialScrolled) {
+      listElement.scrollTop = listElement.scrollHeight
+      initialScrolled = true
+      return
+    }
+    if (previousScrollHeight > 0) {
+      const delta = listElement.scrollHeight - previousScrollHeight
+      if (delta > 0) {
+        listElement.scrollTop += delta
+        previousScrollHeight = 0
+      }
+    }
+  })
+
+  return (
+    <section class="panel history-panel">
+      <div class="panel-header">
+        <h2>聊天记录</h2>
+      </div>
+      <div
+        ref={listElement}
+        class="history-list"
+        onScroll={(event) => {
+          if (props.hasMore && !props.loading && !props.loadingMore && event.currentTarget.scrollTop <= 80) {
+            previousScrollHeight = event.currentTarget.scrollHeight
+            props.onLoadMore()
+          }
+        }}
+      >
+        <Show when={!props.error} fallback={<div class="empty">{props.error}</div>}>
+          <Show
+            when={!props.loading}
+            fallback={<div class="empty">正在加载聊天记录</div>}
+          >
+            <Show
+              when={props.records.length > 0}
+              fallback={<div class="empty">暂无聊天记录</div>}
+            >
+              <div class="history-boundary">
+                {props.loadingMore ? '正在加载更早记录' : props.hasMore ? '向上滚动加载更早记录' : '已加载全部'}
+              </div>
+              <For each={props.records}>
+                {(record) => <HistoryRow record={record} />}
+              </For>
+            </Show>
+          </Show>
+        </Show>
+      </div>
+    </section>
+  )
+}
+
+function HistoryRow(props: { record: HistoryRecord }) {
+  const outgoing = () => props.record.kind === 'channel_outbound'
+
+  return (
+    <article class="history-row">
+      <div class="history-meta">
+        <strong>{outgoing() ? '机器人' : '微信'}</strong>
+        <span>{formatRecordTime(props.record)}</span>
+      </div>
+      <div class="history-bubble">
+        <Show when={props.record.text || props.record.hasMedia} fallback={<span class="muted-text">空消息</span>}>
+          {props.record.hasMedia && <span class="media-chip">media</span>}
+          <span>{props.record.text}</span>
+        </Show>
+      </div>
+    </article>
+  )
+}
+
+function formatRecordTime(record: HistoryRecord) {
+  const timestamp = record.channelTimestamp
+  const seconds = timestamp
+    ? timestamp > 10_000_000_000
+      ? Math.floor(timestamp / 1000)
+      : timestamp
+    : Math.floor(record.id / 1024)
+  if (!seconds) {
+    return '-'
+  }
+  return new Date(seconds * 1000).toLocaleString()
 }
 
 function Detail(props: { label: string; value?: string }) {

@@ -149,6 +149,7 @@ pub struct XClawChannelStatus {
 
 pub struct XClawMessageList {
     records: Vec<XClawMessageRecord>,
+    has_more: bool,
 }
 
 pub struct XClawMessageRecord {
@@ -238,8 +239,9 @@ pub extern "C" fn xclaw_messages_query(
             .tokio
             .block_on(handle.runtime.query_messages(cursor, limit as usize))
     })) {
-        Ok(Ok(records)) => Box::into_raw(Box::new(XClawMessageList {
-            records: records.into_iter().map(XClawMessageRecord::new).collect(),
+        Ok(Ok(page)) => Box::into_raw(Box::new(XClawMessageList {
+            records: page.records.into_iter().map(XClawMessageRecord::new).collect(),
+            has_more: page.has_more,
         })),
         Ok(Err(err)) => {
             set_error(error_out, err.to_string());
@@ -250,6 +252,14 @@ pub extern "C" fn xclaw_messages_query(
             ptr::null_mut()
         }
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xclaw_messages_has_more(list: *const XClawMessageList) -> bool {
+    if list.is_null() {
+        return false;
+    }
+    unsafe { (*list).has_more }
 }
 
 #[unsafe(no_mangle)]

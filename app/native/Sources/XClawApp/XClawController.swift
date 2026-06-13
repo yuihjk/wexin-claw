@@ -44,6 +44,21 @@ private typealias XClawChannelStatusFreeFn = @convention(c) (OpaquePointer?) -> 
 private typealias XClawChannelStatusBoolFn = @convention(c) (OpaquePointer?) -> Bool
 private typealias XClawChannelStatusStringFn = @convention(c) (OpaquePointer?) -> UnsafePointer<CChar>?
 
+private typealias XClawMessagesQueryFn = @convention(c) (
+    OpaquePointer?,
+    Int32,
+    Int64,
+    UInt32,
+    UnsafeMutablePointer<OpaquePointer?>?
+) -> OpaquePointer?
+private typealias XClawMessagesHasMoreFn = @convention(c) (OpaquePointer?) -> Bool
+private typealias XClawMessagesLenFn = @convention(c) (OpaquePointer?) -> Int
+private typealias XClawMessagesGetFn = @convention(c) (OpaquePointer?, Int) -> OpaquePointer?
+private typealias XClawMessagesFreeFn = @convention(c) (OpaquePointer?) -> Void
+private typealias XClawMessageInt64Fn = @convention(c) (OpaquePointer?) -> Int64
+private typealias XClawMessageBoolFn = @convention(c) (OpaquePointer?) -> Bool
+private typealias XClawMessageStringFn = @convention(c) (OpaquePointer?) -> UnsafePointer<CChar>?
+
 private typealias XClawFreeFn = @convention(c) (OpaquePointer?) -> Void
 private typealias XClawErrorMessageFn = @convention(c) (OpaquePointer?) -> UnsafePointer<CChar>?
 private typealias XClawErrorFreeFn = @convention(c) (OpaquePointer?) -> Void
@@ -285,6 +300,8 @@ final class XClawController {
             emitChannelStatus()
         case "channel.logout":
             logoutChannel(accountId: params["accountId"] as? String)
+        case "history.query":
+            queryHistory(requestId: payload["id"], params: params)
         default:
             appState?.emit(type: "native-command-ignored", payload: [
                 "reason": "Unsupported native command",
@@ -370,6 +387,59 @@ final class XClawController {
         }
     }
 
+    private func queryHistory(requestId: Any?, params: [String: Any]) {
+        queue.async { [weak self] in
+            guard let self else {
+                return
+            }
+            guard let handle = self.handle, let library = self.library else {
+                self.appState?.emit(type: "history-result", payload: compactPayload([
+                    "requestId": requestId,
+                    "records": [],
+                    "hasMore": false,
+                ]))
+                return
+            }
+
+            let mode = historyCursorMode(params["mode"] as? String)
+            let cursorId = int64Value(params["cursorId"]) ?? 0
+            let limit = UInt32(max(1, min(intValue(params["limit"]) ?? 100, 500)))
+            var error: OpaquePointer?
+            guard let list = library.messagesQuery(handle, mode, cursorId, limit, &error) else {
+                self.appState?.emit(type: "history-result", payload: compactPayload([
+                    "requestId": requestId,
+                    "error": library.takeErrorMessage(error),
+                ]))
+                return
+            }
+            defer {
+                library.messagesFree(list)
+            }
+
+            let records = (0..<library.messagesLen(list)).compactMap { index -> [String: Any]? in
+                guard let record = library.messagesGet(list, index) else {
+                    return nil
+                }
+                return compactPayload([
+                    "id": library.messageId(record),
+                    "kind": string(library.messageKind(record)),
+                    "messageId": string(library.messageExternalId(record)),
+                    "senderId": library.messageSenderId(record),
+                    "recipientId": library.messageRecipientId(record),
+                    "text": string(library.messageText(record)),
+                    "hasMedia": library.messageHasMedia(record),
+                    "channelTimestamp": library.messageHasChannelTimestamp(record) ? library.messageChannelTimestamp(record) : nil,
+                ])
+            }
+
+            self.appState?.emit(type: "history-result", payload: compactPayload([
+                "requestId": requestId,
+                "records": records,
+                "hasMore": library.messagesHasMore(list),
+            ]))
+        }
+    }
+
     private func clearChannelLoginFiles(accountId: String?) {
         let fileManager = FileManager.default
         let home = resolveClawHome()
@@ -426,6 +496,20 @@ private final class XClawLibrary {
     let channelStatusEnabled: XClawChannelStatusBoolFn
     let channelStatusConfigured: XClawChannelStatusBoolFn
     let channelStatusName: XClawChannelStatusStringFn
+    let messagesQuery: XClawMessagesQueryFn
+    let messagesHasMore: XClawMessagesHasMoreFn
+    let messagesLen: XClawMessagesLenFn
+    let messagesGet: XClawMessagesGetFn
+    let messagesFree: XClawMessagesFreeFn
+    let messageId: XClawMessageInt64Fn
+    let messageKind: XClawMessageStringFn
+    let messageExternalId: XClawMessageStringFn
+    let messageSenderId: XClawMessageInt64Fn
+    let messageRecipientId: XClawMessageInt64Fn
+    let messageText: XClawMessageStringFn
+    let messageHasMedia: XClawMessageBoolFn
+    let messageHasChannelTimestamp: XClawMessageBoolFn
+    let messageChannelTimestamp: XClawMessageInt64Fn
     let free: XClawFreeFn
     private let errorMessage: XClawErrorMessageFn
     private let errorFree: XClawErrorFreeFn
@@ -446,6 +530,20 @@ private final class XClawLibrary {
         channelStatusEnabled = try symbol(rawHandle, "xclaw_channel_status_enabled")
         channelStatusConfigured = try symbol(rawHandle, "xclaw_channel_status_configured")
         channelStatusName = try symbol(rawHandle, "xclaw_channel_status_name")
+        messagesQuery = try symbol(rawHandle, "xclaw_messages_query")
+        messagesHasMore = try symbol(rawHandle, "xclaw_messages_has_more")
+        messagesLen = try symbol(rawHandle, "xclaw_messages_len")
+        messagesGet = try symbol(rawHandle, "xclaw_messages_get")
+        messagesFree = try symbol(rawHandle, "xclaw_messages_free")
+        messageId = try symbol(rawHandle, "xclaw_message_id")
+        messageKind = try symbol(rawHandle, "xclaw_message_kind")
+        messageExternalId = try symbol(rawHandle, "xclaw_message_external_id")
+        messageSenderId = try symbol(rawHandle, "xclaw_message_sender_id")
+        messageRecipientId = try symbol(rawHandle, "xclaw_message_recipient_id")
+        messageText = try symbol(rawHandle, "xclaw_message_text")
+        messageHasMedia = try symbol(rawHandle, "xclaw_message_has_media")
+        messageHasChannelTimestamp = try symbol(rawHandle, "xclaw_message_has_channel_timestamp")
+        messageChannelTimestamp = try symbol(rawHandle, "xclaw_message_channel_timestamp")
         free = try symbol(rawHandle, "xclaw_free")
         errorMessage = try symbol(rawHandle, "xclaw_error_message")
         errorFree = try symbol(rawHandle, "xclaw_error_free")
@@ -543,6 +641,37 @@ private func string(_ pointer: UnsafePointer<CChar>?) -> String? {
 
 private func compactPayload(_ payload: [String: Any?]) -> [String: Any] {
     payload.compactMapValues { $0 }
+}
+
+private func historyCursorMode(_ value: String?) -> Int32 {
+    switch value {
+    case "before": return 1
+    case "after": return 2
+    default: return 0
+    }
+}
+
+private func intValue(_ value: Any?) -> Int? {
+    if let value = value as? Int {
+        return value
+    }
+    if let value = value as? NSNumber {
+        return value.intValue
+    }
+    return nil
+}
+
+private func int64Value(_ value: Any?) -> Int64? {
+    if let value = value as? Int64 {
+        return value
+    }
+    if let value = value as? Int {
+        return Int64(value)
+    }
+    if let value = value as? NSNumber {
+        return value.int64Value
+    }
+    return nil
 }
 
 private func runtimeStateName(_ value: Int32) -> String {

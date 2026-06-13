@@ -84,11 +84,14 @@ impl XClawRuntime {
         &self,
         cursor: MessageCursor,
         limit: usize,
-    ) -> Result<Vec<crate::MessageRecord>> {
+    ) -> Result<crate::MessagePage> {
         let history = self.inner.message_history.lock().await.clone();
         match history {
             Some(history) => history.query(cursor, limit).await,
-            None => Ok(Vec::new()),
+            None => Ok(crate::MessagePage {
+                records: Vec::new(),
+                has_more: false,
+            }),
         }
     }
 

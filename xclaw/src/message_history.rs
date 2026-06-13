@@ -49,6 +49,12 @@ pub struct NewMessage {
     pub channel_timestamp: Option<i64>,
 }
 
+#[derive(Clone, Debug)]
+pub struct MessagePage {
+    pub records: Vec<MessageRecord>,
+    pub has_more: bool,
+}
+
 #[derive(Debug, Default)]
 struct MessageIdGenerator {
     last_second: i64,
@@ -100,15 +106,16 @@ impl MessageHistory {
         Err(last_error.unwrap_or_else(|| anyhow::anyhow!("message id collision retry exhausted")))
     }
 
-    pub async fn query(&self, cursor: MessageCursor, limit: usize) -> Result<Vec<MessageRecord>> {
+    pub async fn query(&self, cursor: MessageCursor, limit: usize) -> Result<MessagePage> {
         let limit = limit.clamp(1, 500) as i64;
+        let query_limit = limit + 1;
         let mut records = match cursor {
             MessageCursor::Latest => {
                 sqlx::query(
                     "select id, kind, message_id, sender_id, recipient_id, text, has_media, channel_timestamp \
                      from messages order by id desc limit ?",
                 )
-                .bind(limit)
+                .bind(query_limit)
                 .fetch_all(&self.pool)
                 .await?
             }
@@ -118,7 +125,7 @@ impl MessageHistory {
                      from messages where id < ? order by id desc limit ?",
                 )
                 .bind(id)
-                .bind(limit)
+                .bind(query_limit)
                 .fetch_all(&self.pool)
                 .await?
             }
@@ -128,7 +135,7 @@ impl MessageHistory {
                      from messages where id > ? order by id asc limit ?",
                 )
                 .bind(id)
-                .bind(limit)
+                .bind(query_limit)
                 .fetch_all(&self.pool)
                 .await?
             }
@@ -137,10 +144,15 @@ impl MessageHistory {
         .map(row_to_record)
         .collect::<Result<Vec<_>>>()?;
 
+        let has_more = records.len() > limit as usize;
+        if has_more {
+            records.truncate(limit as usize);
+        }
+
         if matches!(cursor, MessageCursor::Latest | MessageCursor::Before(_)) {
             records.reverse();
         }
-        Ok(records)
+        Ok(MessagePage { records, has_more })
     }
 
     pub fn spawn_record(&self, message: NewMessage) {

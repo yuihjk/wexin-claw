@@ -144,6 +144,7 @@ XClawMessageList *xclaw_messages_query(
   uint32_t limit,
   XClawError **error_out
 );
+bool xclaw_messages_has_more(const XClawMessageList *list);
 size_t xclaw_messages_len(const XClawMessageList *list);
 const XClawMessageRecord *xclaw_messages_get(const XClawMessageList *list, size_t index);
 void xclaw_messages_free(XClawMessageList *list);
