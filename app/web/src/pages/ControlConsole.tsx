@@ -1,4 +1,5 @@
-import { For, Show, createEffect, createSignal, onCleanup, type JSX } from 'solid-js'
+import { A, useLocation } from '@solidjs/router'
+import { For, Show, createContext, createEffect, createSignal, onCleanup, useContext, type Accessor, type JSX } from 'solid-js'
 import type { NativeEvent } from '../nativeBridge'
 import { logoutChannel, queryChannelStatus, queryHistory, startXClaw } from '../nativeBridge'
 
@@ -35,6 +36,18 @@ type HistoryRecord = {
   channelTimestamp?: number
 }
 
+type ConsoleContextValue = {
+  channel: Accessor<ChannelState>
+  historyRecords: Accessor<HistoryRecord[]>
+  historyLoading: Accessor<boolean>
+  historyLoadingMore: Accessor<boolean>
+  historyHasMore: Accessor<boolean>
+  historyError: Accessor<string | undefined>
+  loadOlderHistory: () => void
+}
+
+const ConsoleContext = createContext<ConsoleContextValue>()
+
 function payloadObject(payload: unknown): Record<string, unknown> {
   return payload && typeof payload === 'object' ? payload as Record<string, unknown> : {}
 }
@@ -69,8 +82,8 @@ function isPreparingRuntime(status?: string) {
   return status === 'starting' || status === 'ready'
 }
 
-function ControlConsole() {
-  const [activeSection, setActiveSection] = createSignal<ActiveSection>('channel')
+function ControlConsole(props: { children?: JSX.Element }) {
+  const location = useLocation()
   const [channel, setChannel] = createSignal<ChannelState>({ connected: false })
   const [historyRecords, setHistoryRecords] = createSignal<HistoryRecord[]>([])
   const [historyLoaded, setHistoryLoaded] = createSignal(false)
@@ -250,7 +263,7 @@ function ControlConsole() {
   })
 
   createEffect(() => {
-    if (activeSection() !== 'channel') {
+    if (activeSectionFromPath(location.pathname) !== 'channel') {
       return
     }
     setChannel((state) => ({
@@ -264,7 +277,7 @@ function ControlConsole() {
   })
 
   createEffect(() => {
-    if (activeSection() !== 'history' || historyLoaded() || historyLoading()) {
+    if (activeSectionFromPath(location.pathname) !== 'history' || historyLoaded() || historyLoading()) {
       return
     }
     setHistoryLoading(true)
@@ -287,47 +300,39 @@ function ControlConsole() {
   })
 
   return (
-    <main class="dashboard">
-      <aside class="sidebar">
-        <div class="sidebar-brand">xClaw</div>
-        <nav class="sidebar-nav" aria-label="Dashboard navigation">
-          <NavItem active={activeSection() === 'channel'} onClick={() => setActiveSection('channel')}>
-            Channel
-          </NavItem>
-          <NavItem active={activeSection() === 'agent'} onClick={() => setActiveSection('agent')}>
-            Agent
-          </NavItem>
-          <NavItem active={activeSection() === 'history'} onClick={() => setActiveSection('history')}>
-            History
-          </NavItem>
-          <NavItem active={activeSection() === 'cron'} onClick={() => setActiveSection('cron')}>
-            Cron
-          </NavItem>
-        </nav>
-      </aside>
+    <ConsoleContext.Provider
+      value={{
+        channel,
+        historyRecords,
+        historyLoading,
+        historyLoadingMore,
+        historyHasMore,
+        historyError,
+        loadOlderHistory,
+      }}
+    >
+      <main class="dashboard">
+        <aside class="sidebar">
+          <div class="sidebar-brand">xClaw</div>
+          <nav class="sidebar-nav" aria-label="Dashboard navigation">
+            <NavItem href="/channel">Channel</NavItem>
+            <NavItem href="/agent">Agent</NavItem>
+            <NavItem href="/history">History</NavItem>
+            <NavItem href="/cron">Cron</NavItem>
+          </nav>
+        </aside>
 
-      <section class="dashboard-content">
-        <header class="toolbar">
-          <div>
-            <h1>{sectionTitle(activeSection())}</h1>
-          </div>
-        </header>
+        <section class="dashboard-content">
+          <header class="toolbar">
+            <div>
+              <h1>{sectionTitle(activeSectionFromPath(location.pathname))}</h1>
+            </div>
+          </header>
 
-        {activeSection() === 'channel' && <ChannelPanel channel={channel()} />}
-        {activeSection() === 'agent' && <section class="blank-panel" aria-label="Agent" />}
-        {activeSection() === 'history' && (
-          <HistoryPanel
-            records={historyRecords()}
-            loading={historyLoading()}
-            loadingMore={historyLoadingMore()}
-            hasMore={historyHasMore()}
-            error={historyError()}
-            onLoadMore={loadOlderHistory}
-          />
-        )}
-        {activeSection() === 'cron' && <section class="blank-panel" aria-label="Cron" />}
-      </section>
-    </main>
+          {props.children}
+        </section>
+      </main>
+    </ConsoleContext.Provider>
   )
 }
 
@@ -385,23 +390,59 @@ function sectionTitle(section: ActiveSection) {
   return 'Channel'
 }
 
-function NavItem(props: { active: boolean; onClick: () => void; children: JSX.Element }) {
+function activeSectionFromPath(pathname: string): ActiveSection {
+  const section = pathname.split('/').filter(Boolean)[0]
+  if (section === 'agent' || section === 'history' || section === 'cron') {
+    return section
+  }
+  return 'channel'
+}
+
+function NavItem(props: { href: string; children: JSX.Element }) {
   return (
-    <div
-      classList={{ 'nav-item': true, active: props.active }}
-      role="button"
-      tabIndex={0}
-      onClick={props.onClick}
-      onKeyDown={(event) => {
-        if (event.key === 'Enter' || event.key === ' ') {
-          event.preventDefault()
-          props.onClick()
-        }
-      }}
-    >
+    <A href={props.href} class="nav-item" activeClass="active" inactiveClass="">
       {props.children}
-    </div>
+    </A>
   )
+}
+
+function useConsole() {
+  const context = useContext(ConsoleContext)
+  if (!context) {
+    throw new Error('ControlConsole route context is unavailable')
+  }
+  return context
+}
+
+export function ChannelConsolePage() {
+  const { channel } = useConsole()
+  return <ChannelPanel channel={channel()} />
+}
+
+export function AgentConsolePage() {
+  return <BlankPanel label="Agent" />
+}
+
+export function HistoryConsolePage() {
+  const history = useConsole()
+  return (
+    <HistoryPanel
+      records={history.historyRecords()}
+      loading={history.historyLoading()}
+      loadingMore={history.historyLoadingMore()}
+      hasMore={history.historyHasMore()}
+      error={history.historyError()}
+      onLoadMore={history.loadOlderHistory}
+    />
+  )
+}
+
+export function CronConsolePage() {
+  return <BlankPanel label="Cron" />
+}
+
+function BlankPanel(props: { label: string }) {
+  return <section class="blank-panel" aria-label={props.label} />
 }
 
 function ChannelPanel(props: { channel: ChannelState }) {

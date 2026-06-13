@@ -39,6 +39,7 @@
   align-items: center;
   color: var(--muted);
   font-size: 14px;
+  text-decoration: none;
   cursor: default;
   user-select: none;
   -webkit-user-select: none;
