@@ -559,6 +559,10 @@ impl CodexAppServerClient {
             "turn/completed" => self.complete_turn(&params).await,
             "turn/failed" | "error" => {
                 let message = extract_error_message(&params).unwrap_or_else(|| method.to_string());
+                if is_transient_reconnect_message(&message) {
+                    tracing::warn!(error = %message, "codex transient reconnect ignored");
+                    return;
+                }
                 self.fail_latest_turn(message).await;
             }
             _ => {}
@@ -739,6 +743,28 @@ fn rpc_id_key(id: &Value) -> String {
         .unwrap_or_else(|| id.to_string())
 }
 
+fn is_transient_reconnect_message(message: &str) -> bool {
+    let trimmed = message.trim();
+    let Some(rest) = trimmed.strip_prefix("Reconnecting") else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let Some(rest) = rest.strip_prefix("...").or_else(|| rest.strip_prefix('…')) else {
+        return false;
+    };
+    let rest = rest.trim();
+    let Some((attempt, total)) = rest.split_once('/') else {
+        return false;
+    };
+    let Ok(attempt) = attempt.trim().parse::<u32>() else {
+        return false;
+    };
+    let Ok(total) = total.trim().parse::<u32>() else {
+        return false;
+    };
+    total > 0 && attempt < total
+}
+
 fn is_approval_request(method: &str) -> bool {
     matches!(
         method,
@@ -825,4 +851,25 @@ fn format_command(params: &Value) -> Option<String> {
             Value::Array(command.clone()).to_string()
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_transient_reconnect_message;
+
+    #[test]
+    fn detects_transient_reconnect_messages() {
+        assert!(is_transient_reconnect_message("Reconnecting... 2/5"));
+        assert!(is_transient_reconnect_message(" Reconnecting... 4/5 "));
+        assert!(is_transient_reconnect_message("Reconnecting… 1/3"));
+    }
+
+    #[test]
+    fn rejects_terminal_or_unrelated_errors() {
+        assert!(!is_transient_reconnect_message("Reconnecting... 5/5"));
+        assert!(!is_transient_reconnect_message("Reconnecting failed"));
+        assert!(!is_transient_reconnect_message(
+            "Request failed with status 500"
+        ));
+    }
 }

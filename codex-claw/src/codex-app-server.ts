@@ -373,6 +373,10 @@ export class CodexAppServerClient {
     }
     if (method === "turn/failed" || method === "error") {
       const message = extractErrorMessage(params) ?? `${method}`;
+      if (isTransientReconnectMessage(message)) {
+        this.logger.warn(`codex transient reconnect ignored method=${method} message=${message}`);
+        return;
+      }
       this.logger.error(`codex event failed method=${method} message=${message}`);
       this.failLatestTurn(new Error(message));
       return;
@@ -616,6 +620,14 @@ function extractCompletedAgentText(params: unknown): string | undefined {
 
 function extractErrorMessage(params: unknown): string | undefined {
   return getStringAt(params, ["message"]) ?? getStringAt(params, ["error", "message"]);
+}
+
+function isTransientReconnectMessage(message: string): boolean {
+  const match = message.trim().match(/^Reconnecting(?:\.{3}|…)\s+(\d+)\s*\/\s*(\d+)$/);
+  if (!match) return false;
+  const attempt = Number.parseInt(match[1], 10);
+  const total = Number.parseInt(match[2], 10);
+  return Number.isFinite(attempt) && Number.isFinite(total) && total > 0 && attempt < total;
 }
 
 function extractThreadId(params: unknown): string | undefined {
