@@ -15,10 +15,8 @@ pub struct AppPaths {
 #[derive(Clone, Debug)]
 pub struct ClawConfig {
     pub repo_root: String,
-    pub codex_app_path: String,
     pub codex_bin: String,
     pub codex_app_server_mode: AppServerMode,
-    pub codex_app_launch_wait_ms: u64,
     pub codex_daemon_start: bool,
     pub turn_timeout_ms: u64,
     pub coalesce_ms: u64,

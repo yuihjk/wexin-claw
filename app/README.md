@@ -18,6 +18,10 @@ lib/CLI/app architecture.
 
 ## Development
 
+Install and authenticate the Codex CLI first. xclaw starts it as
+`codex app-server`; set `CODEX_CLAW_CODEX_BIN` only when automatic discovery
+cannot find the desired CLI binary. Codex.app is not launched or required.
+
 Build the Rust library first:
 
 ```sh

@@ -20,12 +20,33 @@ export function resolveHome(): string {
   return path.resolve(process.env.CODEX_CLAW_HOME?.trim() || path.join(os.homedir(), ".codex-claw"));
 }
 
-export function resolveCodexAppPath(): string {
-  return path.resolve(process.env.CODEX_CLAW_CODEX_APP?.trim() || "/Applications/Codex.app");
+export function resolveCodexCliBin(env: NodeJS.ProcessEnv = process.env): string {
+  const explicit = env.CODEX_CLAW_CODEX_BIN?.trim();
+  if (explicit) return explicit;
+
+  for (const directory of (env.PATH ?? "").split(path.delimiter).filter(Boolean)) {
+    const candidate = path.join(directory, "codex");
+    if (isExecutableFile(candidate)) return candidate;
+  }
+
+  for (const candidate of [
+    path.join(env.HOME?.trim() || os.homedir(), ".local", "bin", "codex"),
+    "/opt/homebrew/bin/codex",
+    "/usr/local/bin/codex",
+  ]) {
+    if (isExecutableFile(candidate)) return candidate;
+  }
+
+  return "codex";
 }
 
-export function resolveCodexAppRuntime(codexAppPath = resolveCodexAppPath()): string {
-  return path.join(codexAppPath, "Contents", "Resources", "codex");
+function isExecutableFile(filePath: string): boolean {
+  try {
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
 }
 
 export function buildPaths(home = resolveHome()): AppPaths {
@@ -57,10 +78,8 @@ export function loadConfig(): { paths: AppPaths; config: ClawConfig } {
     config: {
       home: paths.home,
       repoRoot: resolveRepoRoot(),
-      codexAppPath: resolveCodexAppPath(),
-      codexBin: process.env.CODEX_CLAW_CODEX_BIN?.trim() || resolveCodexAppRuntime(),
+      codexBin: resolveCodexCliBin(),
       codexAppServerMode: parseAppServerMode(process.env.CODEX_CLAW_CODEX_APP_SERVER_MODE),
-      codexAppLaunchWaitMs: envInt("CODEX_CLAW_CODEX_APP_LAUNCH_WAIT_MS", 2_000),
       codexDaemonStart: parseBool(process.env.CODEX_CLAW_CODEX_DAEMON_START, false),
       turnTimeoutMs: envInt("CODEX_CLAW_TURN_TIMEOUT_MS", 10 * 60_000),
       coalesceMs: envInt("CODEX_CLAW_COALESCE_MS", 1_500),

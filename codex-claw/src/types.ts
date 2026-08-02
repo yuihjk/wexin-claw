@@ -11,10 +11,8 @@ export type AppPaths = {
 export type ClawConfig = {
   home: string;
   repoRoot: string;
-  codexAppPath: string;
   codexBin: string;
   codexAppServerMode: "proxy" | "direct";
-  codexAppLaunchWaitMs: number;
   codexDaemonStart: boolean;
   turnTimeoutMs: number;
   coalesceMs: number;

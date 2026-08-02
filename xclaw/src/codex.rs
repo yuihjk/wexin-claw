@@ -1,6 +1,5 @@
 use std::{
     collections::HashMap,
-    fs,
     process::Stdio,
     sync::{
         Arc,
@@ -108,13 +107,6 @@ impl CodexAppServerClient {
         if self.inner.child.lock().await.is_some() {
             return Ok(());
         }
-        self.launch_codex_app().await;
-        if !fs::metadata(&self.inner.config.codex_bin).is_ok() {
-            return Err(anyhow!(
-                "Codex.app runtime not found: {}",
-                self.inner.config.codex_bin
-            ));
-        }
         self.ensure_app_server_daemon().await?;
         *self.inner.status.lock().await = AppServerStatus::Starting;
 
@@ -126,53 +118,79 @@ impl CodexAppServerClient {
             cwd = %self.inner.paths.workspace,
             "codex app-server starting"
         );
-        let mut child = Command::new(&self.inner.config.codex_bin)
+        let child_result = Command::new(&self.inner.config.codex_bin)
             .args(&args)
             .current_dir(&self.inner.paths.workspace)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .kill_on_drop(true)
             .spawn()
-            .context("failed to spawn codex app-server")?;
+            .with_context(|| {
+                format!(
+                    "failed to spawn Codex CLI app-server using {}",
+                    self.inner.config.codex_bin
+                )
+            });
+        let mut child = match child_result {
+            Ok(child) => child,
+            Err(err) => {
+                *self.inner.status.lock().await = AppServerStatus::Stopped;
+                *self.inner.last_error.lock().await = Some(err.to_string());
+                return Err(err);
+            }
+        };
+        let Some(process_id) = child.id() else {
+            let error = "Codex CLI app-server started without a process id".to_string();
+            *self.inner.status.lock().await = AppServerStatus::Stopped;
+            *self.inner.last_error.lock().await = Some(error.clone());
+            return Err(anyhow!(error));
+        };
 
         let stdout = child.stdout.take().context("codex stdout unavailable")?;
         let stderr = child.stderr.take().context("codex stderr unavailable")?;
         *self.inner.stdin.lock().await = child.stdin.take();
         *self.inner.child.lock().await = Some(child);
-        self.spawn_stdout_reader(stdout);
+        self.spawn_stdout_reader(stdout, process_id);
         self.spawn_stderr_reader(stderr);
 
-        self.request(
-            "initialize",
-            Some(json!({
-                "clientInfo": {
-                    "name": "codex_claw",
-                    "title": "Codex Claw",
-                    "version": "0.1.0"
-                }
-            })),
-        )
-        .await?;
-        self.notify("initialized", None).await?;
+        let initialize_result = async {
+            self.request(
+                "initialize",
+                Some(json!({
+                    "clientInfo": {
+                        "name": "codex_claw",
+                        "title": "Codex Claw",
+                        "version": "0.1.0"
+                    }
+                })),
+            )
+            .await?;
+            self.notify("initialized", None).await
+        }
+        .await;
+        if let Err(err) = initialize_result {
+            let message = format!("failed to initialize Codex CLI app-server: {err}");
+            self.stop().await;
+            *self.inner.last_error.lock().await = Some(message.clone());
+            return Err(anyhow!(message));
+        }
+
+        *self.inner.last_error.lock().await = None;
         *self.inner.status.lock().await = AppServerStatus::Ready;
         tracing::info!("codex app-server ready");
         Ok(())
     }
 
     pub async fn stop(&self) {
-        let mut active = self.inner.active_turns.lock().await;
-        for (_, turn) in active.iter_mut() {
-            if let Some(tx) = turn.tx.take() {
-                let _ = tx.send(Err("codex app-server stopped".to_string()));
-            }
-        }
-        active.clear();
-        drop(active);
+        *self.inner.status.lock().await = AppServerStatus::Stopped;
+        *self.inner.stdin.lock().await = None;
+        self.fail_running_work("codex app-server stopped").await;
 
-        if let Some(mut child) = self.inner.child.lock().await.take() {
+        let child = self.inner.child.lock().await.take();
+        if let Some(mut child) = child {
             let _ = child.kill().await;
         }
-        *self.inner.status.lock().await = AppServerStatus::Stopped;
     }
 
     pub async fn start_thread(&self) -> Result<String> {
@@ -375,32 +393,6 @@ impl CodexAppServerClient {
         Ok(())
     }
 
-    async fn launch_codex_app(&self) {
-        if fs::metadata(&self.inner.config.codex_app_path).is_err() {
-            tracing::warn!(
-                codex_app_path = %self.inner.config.codex_app_path,
-                "Codex.app not found; continuing with runtime only"
-            );
-            return;
-        }
-        let result = Command::new("open")
-            .arg(&self.inner.config.codex_app_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-        if let Err(err) = result {
-            tracing::warn!(error = %err, "failed to open Codex.app");
-        }
-        if self.inner.config.codex_app_launch_wait_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(
-                self.inner.config.codex_app_launch_wait_ms,
-            ))
-            .await;
-        }
-    }
-
     async fn ensure_app_server_daemon(&self) -> Result<()> {
         if self.inner.config.codex_app_server_mode != AppServerMode::Proxy
             || !self.inner.config.codex_daemon_start
@@ -412,7 +404,12 @@ impl CodexAppServerClient {
             .current_dir(&self.inner.paths.workspace)
             .status()
             .await
-            .context("failed to start codex app-server daemon")?;
+            .with_context(|| {
+                format!(
+                    "failed to start Codex CLI app-server daemon using {}",
+                    self.inner.config.codex_bin
+                )
+            })?;
         if !status.success() {
             return Err(anyhow!("codex app-server daemon start failed: {status}"));
         }
@@ -478,21 +475,66 @@ impl CodexAppServerClient {
             .context("failed to write codex rpc message")
     }
 
-    fn spawn_stdout_reader(&self, stdout: tokio::process::ChildStdout) {
+    fn spawn_stdout_reader(&self, stdout: tokio::process::ChildStdout, process_id: u32) {
         let this = self.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
+                if !this.is_current_process(process_id).await {
+                    return;
+                }
                 let Ok(message) = serde_json::from_str::<Value>(&line) else {
                     tracing::warn!(line, "ignoring non-JSON app-server line");
                     continue;
                 };
                 this.handle_message(message).await;
             }
-            *this.inner.status.lock().await = AppServerStatus::Stopped;
-            *this.inner.last_error.lock().await =
-                Some("codex app-server stdout closed".to_string());
+
+            let current_child = {
+                let mut child = this.inner.child.lock().await;
+                if child.as_ref().and_then(Child::id) != Some(process_id) {
+                    return;
+                }
+                child.take()
+            };
+            let unexpected = {
+                let mut status = this.inner.status.lock().await;
+                if *status == AppServerStatus::Stopped {
+                    false
+                } else {
+                    *status = AppServerStatus::Stopped;
+                    true
+                }
+            };
+            *this.inner.stdin.lock().await = None;
+            drop(current_child);
+
+            if unexpected {
+                let error = "codex app-server stdout closed".to_string();
+                *this.inner.last_error.lock().await = Some(error.clone());
+                this.fail_running_work(&error).await;
+            }
         });
+    }
+
+    async fn is_current_process(&self, process_id: u32) -> bool {
+        self.inner.child.lock().await.as_ref().and_then(Child::id) == Some(process_id)
+    }
+
+    async fn fail_running_work(&self, error: &str) {
+        let pending = std::mem::take(&mut *self.inner.pending.lock().await);
+        for (_, tx) in pending {
+            let _ = tx.send(Err(error.to_string()));
+        }
+        self.inner.pending_approvals.lock().await.clear();
+
+        let mut active = self.inner.active_turns.lock().await;
+        for turn in active.values_mut() {
+            if let Some(tx) = turn.tx.take() {
+                let _ = tx.send(Err(error.to_string()));
+            }
+        }
+        active.clear();
     }
 
     fn spawn_stderr_reader(&self, stderr: tokio::process::ChildStderr) {

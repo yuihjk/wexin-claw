@@ -1,4 +1,10 @@
-use std::{env, fs, path::PathBuf};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 use anyhow::{Context, Result};
 
@@ -10,19 +16,12 @@ pub fn load_config() -> Result<(AppPaths, ClawConfig)> {
     ensure_home_layout(&paths)?;
     env::set_current_dir(&paths.home).context("failed to chdir to CODEX_CLAW_HOME")?;
 
-    let codex_app_path =
-        env_string("CODEX_CLAW_CODEX_APP").unwrap_or_else(|| "/Applications/Codex.app".to_string());
-    let codex_bin = env_string("CODEX_CLAW_CODEX_BIN")
-        .unwrap_or_else(|| format!("{codex_app_path}/Contents/Resources/codex"));
-
     let config = ClawConfig {
         repo_root: resolve_repo_root()?,
-        codex_app_path,
-        codex_bin,
+        codex_bin: resolve_codex_cli_bin(),
         codex_app_server_mode: parse_app_server_mode(env_string(
             "CODEX_CLAW_CODEX_APP_SERVER_MODE",
         )),
-        codex_app_launch_wait_ms: env_u64("CODEX_CLAW_CODEX_APP_LAUNCH_WAIT_MS", 2_000),
         codex_daemon_start: env_bool("CODEX_CLAW_CODEX_DAEMON_START", false),
         turn_timeout_ms: env_u64("CODEX_CLAW_TURN_TIMEOUT_MS", 10 * 60_000),
         coalesce_ms: env_u64("CODEX_CLAW_COALESCE_MS", 1_500),
@@ -87,6 +86,65 @@ fn resolve_repo_root() -> Result<String> {
     Ok(root.to_string_lossy().to_string())
 }
 
+fn resolve_codex_cli_bin() -> String {
+    let path_directories = env::var_os("PATH")
+        .map(|value| env::split_paths(&value).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let user_home = env::var_os("HOME").map(PathBuf::from);
+    select_codex_cli_bin(
+        env_string("CODEX_CLAW_CODEX_BIN"),
+        &path_directories,
+        user_home.as_deref(),
+        is_executable_file,
+    )
+}
+
+fn select_codex_cli_bin(
+    explicit: Option<String>,
+    path_directories: &[PathBuf],
+    user_home: Option<&Path>,
+    is_executable: impl Fn(&Path) -> bool,
+) -> String {
+    if let Some(explicit) = explicit {
+        return explicit;
+    }
+
+    let path_candidates = path_directories
+        .iter()
+        .map(|directory| directory.join("codex"));
+    let home_candidate = user_home.map(|home| home.join(".local/bin/codex"));
+    let common_candidates = [
+        PathBuf::from("/opt/homebrew/bin/codex"),
+        PathBuf::from("/usr/local/bin/codex"),
+    ];
+
+    path_candidates
+        .chain(home_candidate)
+        .chain(common_candidates)
+        .find(|candidate| is_executable(candidate))
+        .map(|candidate| candidate.to_string_lossy().to_string())
+        .unwrap_or_else(|| "codex".to_string())
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+
+    #[cfg(unix)]
+    {
+        metadata.permissions().mode() & 0o111 != 0
+    }
+
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn absolutize(path: String) -> String {
     let path = PathBuf::from(path);
     if path.is_absolute() {
@@ -149,4 +207,50 @@ fn parse_approvals_reviewer(value: Option<String>) -> Option<String> {
     value
         .filter(|item| ["user", "auto_review"].contains(&item.as_str()))
         .or_else(|| Some("auto_review".to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_codex_cli_override_wins() {
+        let resolved = select_codex_cli_bin(
+            Some("custom-codex".to_string()),
+            &[PathBuf::from("/path/bin")],
+            Some(Path::new("/user")),
+            |_| true,
+        );
+        assert_eq!(resolved, "custom-codex");
+    }
+
+    #[test]
+    fn path_precedes_home_and_common_locations() {
+        let expected = PathBuf::from("/path/bin/codex");
+        let resolved = select_codex_cli_bin(
+            None,
+            &[PathBuf::from("/path/bin")],
+            Some(Path::new("/user")),
+            |candidate| candidate == expected,
+        );
+        assert_eq!(resolved, "/path/bin/codex");
+    }
+
+    #[test]
+    fn home_local_bin_is_used_when_path_has_no_codex() {
+        let expected = PathBuf::from("/user/.local/bin/codex");
+        let resolved = select_codex_cli_bin(
+            None,
+            &[PathBuf::from("/path/bin")],
+            Some(Path::new("/user")),
+            |candidate| candidate == expected,
+        );
+        assert_eq!(resolved, "/user/.local/bin/codex");
+    }
+
+    #[test]
+    fn unresolved_codex_cli_falls_back_to_command_name() {
+        let resolved = select_codex_cli_bin(None, &[], None, |_| false);
+        assert_eq!(resolved, "codex");
+    }
 }

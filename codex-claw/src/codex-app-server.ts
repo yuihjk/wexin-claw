@@ -1,5 +1,4 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import fs from "node:fs";
 import readline from "node:readline";
 
 import type { Logger } from "./logger.js";
@@ -56,21 +55,20 @@ export class CodexAppServerClient {
 
   async start(): Promise<void> {
     if (this.proc) return;
-    await this.launchCodexApp();
-    if (!fs.existsSync(this.config.codexBin)) {
-      throw new Error(`Codex.app runtime not found: ${this.config.codexBin}`);
-    }
     await this.ensureAppServerDaemon();
     this.status = "starting";
+    this.stderrTail = "";
     const args = this.appServerArgs();
     this.logger.info(`codex app-server starting mode=${this.config.codexAppServerMode} bin=${this.config.codexBin} args=${args.join(" ")} cwd=${this.paths.workspace}`);
-    this.proc = spawn(this.config.codexBin, args, {
+    const proc = spawn(this.config.codexBin, args, {
       cwd: this.paths.workspace,
       stdio: ["pipe", "pipe", "pipe"],
       env: process.env,
     });
+    this.proc = proc;
 
-    this.proc.once("exit", (code, signal) => {
+    proc.once("exit", (code, signal) => {
+      if (this.proc !== proc) return;
       const stderr = this.stderrTail.trim();
       this.lastError = [
         `codex app-server exited code=${code ?? "null"} signal=${signal ?? "null"}`,
@@ -89,49 +87,46 @@ export class CodexAppServerClient {
       this.logger.warn(this.lastError);
     });
 
-    this.proc.stderr.on("data", (chunk) => {
+    proc.stderr.on("data", (chunk) => {
+      if (this.proc !== proc) return;
       const text = String(chunk);
       this.stderrTail = `${this.stderrTail}${text}`.slice(-8_000);
       this.logger.debug(`[codex stderr] ${text.trim()}`);
     });
 
-    readline.createInterface({ input: this.proc.stdout }).on("line", (line) => this.handleLine(line));
-
-    await this.request("initialize", {
-      clientInfo: {
-        name: "codex_claw",
-        title: "Codex Claw",
-        version: "0.1.0",
-      },
+    readline.createInterface({ input: proc.stdout }).on("line", (line) => {
+      if (this.proc === proc) this.handleLine(line);
     });
-    this.notify("initialized");
+
+    try {
+      await waitForSpawn(proc);
+    } catch (err) {
+      const message = `failed to spawn Codex CLI app-server using ${this.config.codexBin}: ${String(err)}`;
+      if (this.proc === proc) this.proc = undefined;
+      this.status = "stopped";
+      this.lastError = message;
+      throw new Error(message);
+    }
+
+    try {
+      await this.request("initialize", {
+        clientInfo: {
+          name: "codex_claw",
+          title: "Codex Claw",
+          version: "0.1.0",
+        },
+      });
+      this.notify("initialized");
+    } catch (err) {
+      const message = `failed to initialize Codex CLI app-server: ${String(err)}`;
+      await this.stop();
+      this.lastError = message;
+      throw new Error(message);
+    }
+
+    this.lastError = undefined;
     this.status = "ready";
     this.logger.info(`codex app-server ready pid=${this.proc.pid ?? "unknown"}`);
-  }
-
-  private async launchCodexApp(): Promise<void> {
-    if (!fs.existsSync(this.config.codexAppPath)) {
-      this.logger.warn(`Codex.app not found at ${this.config.codexAppPath}; continuing with runtime only`);
-      return;
-    }
-
-    await new Promise<void>((resolve) => {
-      const proc = spawn("open", [this.config.codexAppPath], {
-        stdio: "ignore",
-      });
-      proc.once("exit", (code) => {
-        if (code !== 0) this.logger.warn(`open Codex.app exited with code=${code}`);
-        resolve();
-      });
-      proc.once("error", (err) => {
-        this.logger.warn(`failed to open Codex.app: ${String(err)}`);
-        resolve();
-      });
-    });
-
-    if (this.config.codexAppLaunchWaitMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, this.config.codexAppLaunchWaitMs));
-    }
   }
 
   private appServerArgs(): string[] {
@@ -154,6 +149,12 @@ export class CodexAppServerClient {
   }
 
   async stop(): Promise<void> {
+    for (const pending of this.pending.values()) {
+      pending.reject(new Error("codex app-server stopped"));
+    }
+    this.pending.clear();
+    this.pendingApprovals.clear();
+
     for (const turn of this.activeTurns.values()) {
       clearTimeout(turn.timer);
       turn.reject(new Error("codex app-server stopped"));
@@ -648,6 +649,21 @@ function extractTurnId(params: unknown): string | undefined {
     getStringAt(params, ["turn_id"]) ??
     getStringAt(params, ["turn", "id"])
   );
+}
+
+function waitForSpawn(proc: ChildProcessWithoutNullStreams): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onSpawn = () => {
+      proc.off("error", onError);
+      resolve();
+    };
+    const onError = (error: Error) => {
+      proc.off("spawn", onSpawn);
+      reject(error);
+    };
+    proc.once("spawn", onSpawn);
+    proc.once("error", onError);
+  });
 }
 
 function runCommand(command: string, args: string[], cwd: string): Promise<{ code: number | null; stdout: string; stderr: string }> {

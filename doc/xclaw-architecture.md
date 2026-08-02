@@ -28,6 +28,11 @@ The Rust library owns:
 - thread store
 - shutdown and cleanup
 
+The runtime launches the locally installed Codex CLI as `codex app-server`.
+It does not launch Codex.app. `CODEX_CLAW_CODEX_BIN` can override the CLI
+binary; otherwise xclaw searches `PATH`, `$HOME/.local/bin`, and common
+Homebrew locations.
+
 The library does not rely on app UI state, socket commands, or CLI signals.
 
 ## Runtime API

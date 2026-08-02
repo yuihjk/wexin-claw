@@ -144,49 +144,45 @@ The main process should treat Weixin channel as a transport. This keeps the desi
 
 ## Codex Integration
 
-Use Codex.app, not a global command-line Codex installation.
+Use the locally installed Codex CLI.
 
-On macOS the default app path is:
-
-```text
-/Applications/Codex.app
-```
-
-The app-server runtime should be resolved from the app bundle:
+The runtime resolves the CLI in this order:
 
 ```text
-/Applications/Codex.app/Contents/Resources/codex app-server
+CODEX_CLAW_CODEX_BIN
+codex found on PATH
+$HOME/.local/bin/codex
+/opt/homebrew/bin/codex
+/usr/local/bin/codex
 ```
 
-The main process should best-effort launch the GUI app before connecting:
+The normal bot flow starts app-server directly over stdio:
 
-```bash
-open /Applications/Codex.app
+```text
+codex app-server
 ```
 
-Then connect to the app-server exposed by Codex.app through the app-bundled proxy:
+Proxy mode remains optional for environments that explicitly use the daemon:
 
 ```bash
-/Applications/Codex.app/Contents/Resources/codex app-server daemon start
-/Applications/Codex.app/Contents/Resources/codex app-server proxy
+codex app-server daemon start
+codex app-server proxy
 ```
 
 The integration should use stdio JSON-RPC.
 
 Do not use `codex exec` for the main bot flow.
-Do not depend on `/opt/homebrew/bin/codex` or another global CLI wrapper for normal operation.
+Do not hardcode a Codex.app-bundled runtime for normal operation.
 
 Configuration:
 
 ```text
-CODEX_CLAW_CODEX_APP=/Applications/Codex.app
-CODEX_CLAW_CODEX_BIN=/Applications/Codex.app/Contents/Resources/codex
+CODEX_CLAW_CODEX_BIN=/optional/absolute/path/to/codex
 CODEX_CLAW_CODEX_APP_SERVER_MODE=direct
-CODEX_CLAW_CODEX_APP_LAUNCH_WAIT_MS=2000
 CODEX_CLAW_CODEX_DAEMON_START=false
 ```
 
-`CODEX_CLAW_CODEX_BIN` is only an override. The default should be derived from `CODEX_CLAW_CODEX_APP`.
+`CODEX_CLAW_CODEX_BIN` is an optional override. When it is unset, the runtime discovers the local CLI using the search order above.
 `CODEX_CLAW_CODEX_APP_SERVER_MODE=proxy` is only for environments with a working Codex app-server daemon/control socket.
 
 The main process is responsible for:
@@ -201,7 +197,7 @@ The main process is responsible for:
 - Waiting for `turn/completed`.
 - Returning the final response to the channel worker.
 
-If a GUI handoff is needed later, Codex app deep links such as `codex://threads/new` may be added separately. They are not the primary automation interface.
+Codex.app is not launched and is not required by the bot runtime.
 
 ## Codex JSON-RPC Support
 
@@ -538,12 +534,12 @@ Suggested root script:
 - Do not store channel data in `~/.openclaw`.
 - Do not use the repository as Codex's working directory.
 - Do not use `codex exec` for the main interactive bot flow.
-- Do not require Codex.app GUI interaction for normal message handling.
+- Do not launch or depend on Codex.app for normal message handling.
 
 ## Open Questions
 
 - Channel worker restart policy: restart forever, fixed retries, or fail-fast.
-- Whether Codex app-server should be one process for all senders or restarted on failure with thread resume.
+- Whether Codex CLI app-server should be one process for all senders or restarted on failure with thread resume.
 - Maximum Weixin reply chunk size.
 - Whether non-text media messages should be ignored, summarized, or forwarded as files into the Codex workspace.
 - Whether sender authorization should default to deny unless `WX_ALLOW_FROM` is set.
